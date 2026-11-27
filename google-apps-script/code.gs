@@ -9,45 +9,45 @@
 //     the Worker leg works.
 //  4. Deploy > Manage deployments > pencil > Version: "New version" > Deploy.
 //     Execute as = Me, Who has access = Anyone. Use the /exec URL.
-
+ 
 // Must equal the key the local client sends (field "k"). Use a long random string and put the same value
 // in the client.
-const AUTH_KEY = "change-this-key";
-
+const AUTH_KEY = "";
+ 
 // Full URL of your Cloudflare Worker, including https://  e.g. "https://my-app.my-name.workers.dev"
-const WORKER_URL = "https://your.workers.dev";
-
+const WORKER_URL = "";
+ 
 // Optional: must equal ACCESS_KEY on the Worker. Leave "" if the Worker does not use ACCESS_KEY.
 const WORKER_KEY = "";
-
+ 
 const VERSION = "3.3";
-
+ 
 const SKIP_HEADERS = {
   host: 1, connection: 1, "content-length": 1, "accept-encoding": 1,
   "transfer-encoding": 1,
 };
-
+ 
 // Methods that may be sent twice without side effects.
 const REPEATABLE_METHODS = { GET: 1, HEAD: 1, OPTIONS: 1 };
-
+ 
 function doPost(e) {
   try {
     if (!e || !e.postData || !e.postData.contents) return _json({ e: "empty request" });
-
+ 
     var req = JSON.parse(e.postData.contents);
     if (!req || req.k !== AUTH_KEY) return _json({ e: "unauthorized" });
-
+ 
     var cfgError = _checkConfig();
     if (cfgError) return _json({ e: cfgError });
-
+ 
     if (Array.isArray(req.q)) return _doBatch(req.q);
     return _doSingle(req);
-
+ 
   } catch (err) {
     return _json({ e: String(err) });
   }
 }
-
+ 
 function _checkConfig() {
   if (typeof WORKER_URL !== "string" || !/^https?:\/\//i.test(WORKER_URL) ||
       WORKER_URL.indexOf("your.workers.dev") !== -1) {
@@ -55,14 +55,14 @@ function _checkConfig() {
   }
   return null;
 }
-
+ 
 function _isValidItem(item) {
   return !!item && typeof item === "object" && typeof item.u === "string" && /^https?:\/\//i.test(item.u);
 }
-
+ 
 function _doSingle(req) {
   if (!_isValidItem(req)) return _json({ e: "bad url" });
-
+ 
   try {
     var resp = UrlFetchApp.fetch(WORKER_URL, _fetchOptions(_buildWorkerPayload(req)));
     return _json(_parseWorkerResponse(resp));
@@ -70,11 +70,11 @@ function _doSingle(req) {
     return _json({ e: String(err) });
   }
 }
-
+ 
 function _doBatch(items) {
   var results = new Array(items.length);
   var jobs = [];   // { index: position in items, payload: object for the worker }
-
+ 
   for (var i = 0; i < items.length; i++) {
     if (!_isValidItem(items[i])) {
       results[i] = { e: "bad url" };
@@ -82,11 +82,11 @@ function _doBatch(items) {
     }
     jobs.push({ index: i, payload: _buildWorkerPayload(items[i]) });
   }
-
+ 
   if (jobs.length > 0) {
     var responses = null;
     var batchError = "";
-
+ 
     // fetchAll() throws for the WHOLE batch if any single request fails at network level.
     // Try the parallel path first; if it throws, repeat only requests that are safe to send twice.
     try {
@@ -100,7 +100,7 @@ function _doBatch(items) {
       responses = null;
       batchError = String(batchErr);
     }
-
+ 
     for (var j = 0; j < jobs.length; j++) {
       var method = jobs[j].payload.m;
       var out;
@@ -119,10 +119,10 @@ function _doBatch(items) {
       results[jobs[j].index] = out;
     }
   }
-
+ 
   return _json({ q: results });
 }
-
+ 
 function _fetchOptions(payload) {
   var opts = {
     method: "post",
@@ -134,14 +134,14 @@ function _fetchOptions(payload) {
   if (WORKER_KEY) opts.headers = { "x-access-key": WORKER_KEY };
   return opts;
 }
-
+ 
 // Title of an HTML page, or its text with tags removed, cut to 300 characters.
 function _snippet(text) {
   var title = String(text).match(/<title[^>]*>([^<]*)<\/title>/i);
   var s = title ? title[1] : String(text).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
   return s.substring(0, 300).trim();
 }
-
+ 
 // Turns the worker's HTTP response into an object. If the worker (or Cloudflare itself, e.g.
 // "Error 1101 Worker threw exception") returned something other than the app's own JSON,
 // the client gets the HTTP status and the page title instead of a confusing parse error.
@@ -153,13 +153,13 @@ function _parseWorkerResponse(resp) {
     // Accept only the response envelope: {s, h, b} on success, {e} on failure.
     if (obj && (typeof obj.s === "number" || typeof obj.e === "string")) return obj;
   } catch (err) { /* fall through */ }
-
+ 
   return { e: "invalid reply from worker (HTTP " + status + "): " + _snippet(text) };
 }
-
+ 
 function _buildWorkerPayload(req) {
   var headers = {};
-
+ 
   // Lower-case every header name so differently-cased duplicates can never both survive.
   if (req.h && typeof req.h === "object") {
     for (var k in req.h) {
@@ -169,10 +169,10 @@ function _buildWorkerPayload(req) {
       }
     }
   }
-
+ 
   // The local client rebuilds response bodies from bytes; ask for identity encoding.
   headers["accept-encoding"] = "identity";
-
+ 
   return {
     u: req.u,
     m: String(req.m || "GET").toUpperCase(),
@@ -182,7 +182,7 @@ function _buildWorkerPayload(req) {
     r: req.r !== false
   };
 }
-
+ 
 function doGet(e) {
   var html = [
     '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">',
@@ -239,13 +239,13 @@ function doGet(e) {
     .setTitle("Service Status")
     .addMetaTag("viewport", "width=device-width, initial-scale=1");
 }
-
+ 
 function _json(obj) {
   return ContentService
     .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
 }
-
+ 
 // Run this once from the editor (select selfTest, press Run). The first run shows the permission prompt;
 // accept it. Then open View > Logs (or Execution log) to read the result.
 function selfTest() {

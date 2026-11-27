@@ -14,7 +14,7 @@
 
 // Optional. Your worker address ("my-app.me.workers.dev" or the full https:// URL).
 // The worker always blocks fetching its own hostname, with or without this.
-const WORKER_URL = "Your-Cloudflare-worker-address";
+const WORKER_URL = "";
 
 // Optional shared secret. When set, every POST must carry the header "x-access-key" with this value
 // (put the same value in WORKER_KEY inside code.gs). Leave "" to disable.
@@ -100,7 +100,7 @@ export default {
             // Nothing may escape this handler: an uncaught exception is what Cloudflare shows as error 1101.
             try {
                 if (!(err instanceof AppError)) console.error("request failure:", (err && err.stack) || String(err));
-            } catch (_) {}
+            } catch (_) { }
             if (err && err.name === "AbortError") {
                 return json({ e: "upstream timeout" }, 504);
             }
@@ -316,18 +316,18 @@ async function readCapped(stream, maxBytes) {
     let total = 0;
 
     try {
-        for (;;) {
+        for (; ;) {
             const { done, value } = await reader.read();
             if (done) break;
             total += value.byteLength;
             if (total > maxBytes) {
-                try { await reader.cancel(); } catch (_) {}
+                try { await reader.cancel(); } catch (_) { }
                 throw tooLargeError(maxBytes);
             }
             chunks.push(value);
         }
     } finally {
-        try { reader.releaseLock(); } catch (_) {}
+        try { reader.releaseLock(); } catch (_) { }
     }
 
     if (chunks.length === 1) return chunks[0];
@@ -356,7 +356,7 @@ async function readResponseBody(resp, maxBytes) {
     if (!layers.length) {
         const declared = Number(resp.headers.get("content-length"));
         if (declared > maxBytes) {
-            try { await resp.body.cancel(); } catch (_) {}
+            try { await resp.body.cancel(); } catch (_) { }
             throw tooLargeError(maxBytes);
         }
     }
@@ -596,7 +596,7 @@ async function callUpstream(payload, env, upstreamUrl, selfHosts, maxBytes) {
         });
 
         if (!resp.ok) {
-            try { if (resp.body) await resp.body.cancel(); } catch (_) {}
+            try { if (resp.body) await resp.body.cancel(); } catch (_) { }
             return upstreamFailure("upstream status " + resp.status, modeAfterSend);
         }
 
