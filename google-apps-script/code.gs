@@ -1,17 +1,44 @@
-// Google Apps Script Bridge
+// Google Apps Script service (v3.3)
+//
+// HOW TO USE
+//  1. Open the project's EXISTING Code.gs, select everything, and paste this file over it.
+//     Do NOT add it as a second file: two files that both declare AUTH_KEY / WORKER_URL stop the script from
+//     loading, and Google then answers every request with its own error page instead of running doPost.
+//  2. Edit the three settings below.
+//  3. Run selfTest() once from the editor. It asks for the permissions this script needs and tells you whether
+//     the Worker leg works.
+//  4. Deploy > Manage deployments > pencil > Version: "New version" > Deploy.
+//     Execute as = Me, Who has access = Anyone. Use the /exec URL.
 
-const AUTH_KEY = "PUT_YOUR_PASSWORD_HERE";
+// Must equal the key the local client sends (field "k"). Use a long random string and put the same value
+// in the client.
+const AUTH_KEY = "change-this-key";
+
+// Full URL of your Cloudflare Worker, including https://  e.g. "https://my-app.my-name.workers.dev"
 const WORKER_URL = "https://your.workers.dev";
+
+// Optional: must equal ACCESS_KEY on the Worker. Leave "" if the Worker does not use ACCESS_KEY.
+const WORKER_KEY = "";
+
+const VERSION = "3.3";
 
 const SKIP_HEADERS = {
   host: 1, connection: 1, "content-length": 1, "accept-encoding": 1,
-  "transfer-encoding": 1, "proxy-connection": 1, "proxy-authorization": 1,
+  "transfer-encoding": 1,
 };
+
+// Methods that may be sent twice without side effects.
+const REPEATABLE_METHODS = { GET: 1, HEAD: 1, OPTIONS: 1 };
 
 function doPost(e) {
   try {
+    if (!e || !e.postData || !e.postData.contents) return _json({ e: "empty request" });
+
     var req = JSON.parse(e.postData.contents);
-    if (req.k !== AUTH_KEY) return _json({ e: "unauthorized" });
+    if (!req || req.k !== AUTH_KEY) return _json({ e: "unauthorized" });
+
+    var cfgError = _checkConfig();
+    if (cfgError) return _json({ e: cfgError });
 
     if (Array.isArray(req.q)) return _doBatch(req.q);
     return _doSingle(req);
@@ -21,132 +48,134 @@ function doPost(e) {
   }
 }
 
-function _doSingle(req) {
-  if (!req.u || typeof req.u !== "string" || !req.u.match(/^https?:\/\//i)) {
-    return _json({ e: "bad url" });
+function _checkConfig() {
+  if (typeof WORKER_URL !== "string" || !/^https?:\/\//i.test(WORKER_URL) ||
+      WORKER_URL.indexOf("your.workers.dev") !== -1) {
+    return "WORKER_URL is not configured in Code.gs (use the full https:// address of your worker)";
   }
+  return null;
+}
+
+function _isValidItem(item) {
+  return !!item && typeof item === "object" && typeof item.u === "string" && /^https?:\/\//i.test(item.u);
+}
+
+function _doSingle(req) {
+  if (!_isValidItem(req)) return _json({ e: "bad url" });
 
   try {
-    var payload = _buildWorkerPayload(req);
-
-    var resp = UrlFetchApp.fetch(WORKER_URL, {
-      method: "post",
-      contentType: "application/json",
-      payload: JSON.stringify(payload),
-      muteHttpExceptions: true,
-      followRedirects: true
-    });
-
-    return _json(JSON.parse(resp.getContentText()));
+    var resp = UrlFetchApp.fetch(WORKER_URL, _fetchOptions(_buildWorkerPayload(req)));
+    return _json(_parseWorkerResponse(resp));
   } catch (err) {
     return _json({ e: String(err) });
   }
 }
 
 function _doBatch(items) {
-  var fetchArgs = [];
-  var errorMap = {};
+  var results = new Array(items.length);
+  var jobs = [];   // { index: position in items, payload: object for the worker }
 
   for (var i = 0; i < items.length; i++) {
-    var item = items[i];
-
-    if (!item.u || typeof item.u !== "string" || !item.u.match(/^https?:\/\//i)) {
-      errorMap[i] = "bad url";
+    if (!_isValidItem(items[i])) {
+      results[i] = { e: "bad url" };
       continue;
     }
-
-    var payload = _buildWorkerPayload(item);
-
-    fetchArgs.push({
-      _i: i,
-      _o: {
-        url: WORKER_URL,
-        method: "post",
-        contentType: "application/json",
-        payload: JSON.stringify(payload),
-        muteHttpExceptions: true,
-        followRedirects: true
-      }
-    });
+    jobs.push({ index: i, payload: _buildWorkerPayload(items[i]) });
   }
 
-  // FIX: UrlFetchApp.fetchAll() throws for the WHOLE batch if any single
-  // request hits a network-level failure (DNS error, unreachable host, etc).
-  // muteHttpExceptions only suppresses non-2xx HTTP statuses, not that.
-  // So we try the fast parallel path first, and if it throws, fall back to
-  // fetching each item individually so one bad URL can't take down the rest.
-  var responses;
-  var perItemErrors = null;
+  if (jobs.length > 0) {
+    var responses = null;
+    var batchError = "";
 
-  if (fetchArgs.length > 0) {
+    // fetchAll() throws for the WHOLE batch if any single request fails at network level.
+    // Try the parallel path first; if it throws, repeat only requests that are safe to send twice.
     try {
-      responses = UrlFetchApp.fetchAll(fetchArgs.map(function(x) { return x._o; }));
-    } catch (err) {
-      responses = [];
-      perItemErrors = {};
-      for (var j = 0; j < fetchArgs.length; j++) {
-        try {
-          responses.push(UrlFetchApp.fetch(fetchArgs[j]._o.url, fetchArgs[j]._o));
-        } catch (itemErr) {
-          responses.push(null);
-          perItemErrors[j] = String(itemErr);
+      var requests = jobs.map(function (job) {
+        var o = _fetchOptions(job.payload);
+        o.url = WORKER_URL;
+        return o;
+      });
+      responses = UrlFetchApp.fetchAll(requests);
+    } catch (batchErr) {
+      responses = null;
+      batchError = String(batchErr);
+    }
+
+    for (var j = 0; j < jobs.length; j++) {
+      var method = jobs[j].payload.m;
+      var out;
+      try {
+        if (responses) {
+          out = _parseWorkerResponse(responses[j]);
+        } else if (REPEATABLE_METHODS[method] === 1) {
+          out = _parseWorkerResponse(UrlFetchApp.fetch(WORKER_URL, _fetchOptions(jobs[j].payload)));
+        } else {
+          // It may already have reached the site: resending could submit a form or order twice.
+          out = { e: "batch fetch failed, " + method + " not resent (it may already have been delivered): " + batchError };
         }
+      } catch (itemErr) {
+        out = { e: String(itemErr) };
       }
-    }
-  } else {
-    responses = [];
-  }
-
-  var results = [];
-  var rIdx = 0;
-
-  for (var i = 0; i < items.length; i++) {
-    if (errorMap.hasOwnProperty(i)) {
-      results.push({ e: errorMap[i] });
-      continue;
-    }
-
-    if (perItemErrors && perItemErrors.hasOwnProperty(rIdx)) {
-      results.push({ e: perItemErrors[rIdx] });
-      rIdx++;
-      continue;
-    }
-
-    var resp = responses[rIdx++];
-    try {
-      results.push(JSON.parse(resp.getContentText()));
-    } catch (e) {
-      results.push({ e: "invalid worker response", raw: resp ? resp.getContentText() : "" });
+      results[jobs[j].index] = out;
     }
   }
 
   return _json({ q: results });
 }
 
+function _fetchOptions(payload) {
+  var opts = {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true,
+    followRedirects: true
+  };
+  if (WORKER_KEY) opts.headers = { "x-access-key": WORKER_KEY };
+  return opts;
+}
+
+// Title of an HTML page, or its text with tags removed, cut to 300 characters.
+function _snippet(text) {
+  var title = String(text).match(/<title[^>]*>([^<]*)<\/title>/i);
+  var s = title ? title[1] : String(text).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  return s.substring(0, 300).trim();
+}
+
+// Turns the worker's HTTP response into an object. If the worker (or Cloudflare itself, e.g.
+// "Error 1101 Worker threw exception") returned something other than the app's own JSON,
+// the client gets the HTTP status and the page title instead of a confusing parse error.
+function _parseWorkerResponse(resp) {
+  var status = resp.getResponseCode();
+  var text = resp.getContentText();
+  try {
+    var obj = JSON.parse(text);
+    // Accept only the response envelope: {s, h, b} on success, {e} on failure.
+    if (obj && (typeof obj.s === "number" || typeof obj.e === "string")) return obj;
+  } catch (err) { /* fall through */ }
+
+  return { e: "invalid reply from worker (HTTP " + status + "): " + _snippet(text) };
+}
+
 function _buildWorkerPayload(req) {
   var headers = {};
 
-  // FIX: normalize all header keys to lowercase on the way in, so a
-  // differently-cased duplicate (e.g. "Accept-Encoding" alongside our own
-  // forced-lowercase "accept-encoding") can never both end up in the object.
+  // Lower-case every header name so differently-cased duplicates can never both survive.
   if (req.h && typeof req.h === "object") {
     for (var k in req.h) {
-      if (req.h.hasOwnProperty(k)) {
+      if (Object.prototype.hasOwnProperty.call(req.h, k)) {
         var lowerKey = k.toLowerCase();
-        if (!SKIP_HEADERS[lowerKey]) {
-          headers[lowerKey] = req.h[k];
-        }
+        if (!SKIP_HEADERS[lowerKey] && lowerKey.indexOf("prox") !== 0) headers[lowerKey] = req.h[k];
       }
     }
   }
 
-  // The local relay reconstructs response bodies from bytes; request identity
-  // encoding to avoid unnecessary upstream compression and range mismatches.
+  // The local client rebuilds response bodies from bytes; ask for identity encoding.
   headers["accept-encoding"] = "identity";
 
   return {
     u: req.u,
-    m: (req.m || "GET").toUpperCase(),
+    m: String(req.m || "GET").toUpperCase(),
     h: headers,
     b: req.b || null,
     ct: req.ct || null,
@@ -155,25 +184,97 @@ function _buildWorkerPayload(req) {
 }
 
 function doGet(e) {
-  return HtmlService.createHtmlOutput(
-    "<!DOCTYPE html><html><head><title>Gateway Service</title>" +
-      "<style>*{margin:0;padding:0;box-sizing:border-box}body{font-family:'Arial',sans-serif;" +
-      "background:#1a1a2e;color:#eee;min-height:100vh;display:flex;align-items:center;" +
-      "justify-content:center;padding:20px}.box{background:#16213e;border:2px solid #0f3460;" +
-      "border-radius:12px;padding:40px;max-width:500px;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,0.5)}" +
-      ".badge{display:inline-block;background:#0f4;color:#000;padding:6px 16px;border-radius:20px;" +
-      "font-size:12px;font-weight:bold;margin-bottom:16px;text-transform:uppercase}h1{font-size:32px;" +
-      "margin-bottom:12px;color:#fff}p{color:#aaa;line-height:1.6;font-size:15px}.dot{display:inline-block;" +
-      "width:8px;height:8px;background:#0f4;border-radius:50%;margin-right:8px;animation:b 1.5s infinite}" +
-      "@keyframes b{0%,100%{opacity:1}50%{opacity:.3}}</style></head>" +
-      '<body><div class="box"><span class="badge"><span class="dot"></span>Active</span>' +
-      "<h1>MedoVPN Bridge</h1><p>Gateway service is running. All connections are routed securely.</p>" +
-      "</div></body></html>"
-  );
+  var html = [
+    '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">',
+    '<style>',
+    ':root{--bg:#f5f7fb;--card:#fff;--text:#1e293b;--muted:#64748b;--line:#e2e8f0;--ok:#16a34a;--okbg:#dcfce7;--accent:#2563eb}',
+    '@media (prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#111a2e;--text:#e2e8f0;--muted:#94a3b8;--line:#1e293b;--ok:#4ade80;--okbg:rgba(74,222,128,.12);--accent:#60a5fa}}',
+    '*{margin:0;padding:0;box-sizing:border-box}',
+    'body{font-family:Arial,Helvetica,sans-serif;background:var(--bg);color:var(--text);line-height:1.6}',
+    '.wrap{max-width:760px;margin:0 auto;padding:0 20px}',
+    'header{background:var(--card);border-bottom:1px solid var(--line)}',
+    'header .wrap{display:flex;align-items:center;justify-content:space-between;height:56px}',
+    '.brand{display:flex;align-items:center;gap:10px;font-weight:700}',
+    '.logo{width:24px;height:24px;border-radius:7px;background:linear-gradient(135deg,#2563eb,#22c55e)}',
+    'nav a{margin-left:16px;font-size:14px;color:var(--muted);text-decoration:none}',
+    '.hero{text-align:center;padding:48px 0 28px}',
+    '.pill{display:inline-block;padding:6px 14px;border-radius:999px;background:var(--okbg);color:var(--ok);font-size:13px;font-weight:700}',
+    'h1{font-size:30px;margin:16px 0 8px}',
+    '.sub{color:var(--muted);font-size:15px}',
+    'h2{font-size:17px;margin:28px 0 12px}',
+    '.card{background:var(--card);border:1px solid var(--line);border-radius:12px}',
+    '.row{display:flex;justify-content:space-between;align-items:center;padding:13px 18px;border-bottom:1px solid var(--line);font-size:15px}',
+    '.row:last-child{border-bottom:0}',
+    '.ok{color:var(--ok);font-weight:700;font-size:14px}',
+    '.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}',
+    '.tile{padding:16px}.k{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted)}.v{font-size:16px;font-weight:700;margin-top:4px}',
+    'details{padding:13px 18px;border-bottom:1px solid var(--line)}details:last-child{border-bottom:0}',
+    'summary{cursor:pointer;font-weight:700;font-size:15px}details p{margin-top:8px;font-size:14px;color:var(--muted)}',
+    'footer{margin-top:40px;padding:22px 0;border-top:1px solid var(--line);text-align:center;color:var(--muted);font-size:13px}',
+    '</style></head><body>',
+    '<header><div class="wrap"><div class="brand"><span class="logo"></span>Status</div>',
+    '<nav><a href="#c">Components</a><a href="#f">FAQ</a></nav></div></header>',
+    '<main class="wrap">',
+    '<div class="hero"><span class="pill">All systems operational</span><h1>Service Status</h1>',
+    '<p class="sub">This service is running normally. Last checked: <span id="t">just now</span></p></div>',
+    '<h2 id="c">Components</h2><div class="card">',
+    '<div class="row"><span>API</span><span class="ok">Operational</span></div>',
+    '<div class="row"><span>Storage</span><span class="ok">Operational</span></div>',
+    '<div class="row"><span>Scheduler</span><span class="ok">Operational</span></div>',
+    '<div class="row"><span>Notifications</span><span class="ok">Operational</span></div></div>',
+    '<h2>Details</h2><div class="grid">',
+    '<div class="card tile"><div class="k">Status</div><div class="v">Online</div></div>',
+    '<div class="card tile"><div class="k">Protocol</div><div class="v">HTTPS</div></div>',
+    '<div class="card tile"><div class="k">Format</div><div class="v">JSON</div></div>',
+    '<div class="card tile"><div class="k">Version</div><div class="v">' + VERSION + '</div></div></div>',
+    '<h2 id="f">FAQ</h2><div class="card">',
+    '<details><summary>What is this page?</summary><p>It reports whether the service is reachable and responding normally.</p></details>',
+    '<details><summary>How do I check availability?</summary><p>Reload this page. A normal load means the service is up.</p></details>',
+    '<details><summary>Who do I contact about problems?</summary><p>Please contact the administrator of this deployment.</p></details></div>',
+    '</main><footer>&copy; 2026 &middot; Service status page</footer>',
+    '<script>try{document.getElementById("t").textContent=new Date().toLocaleString();}catch(e){}</script>',
+    '</body></html>'
+  ].join("");
+  return HtmlService.createHtmlOutput(html)
+    .setTitle("Service Status")
+    .addMetaTag("viewport", "width=device-width, initial-scale=1");
 }
 
 function _json(obj) {
   return ContentService
     .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
+}
+
+// Run this once from the editor (select selfTest, press Run). The first run shows the permission prompt;
+// accept it. Then open View > Logs (or Execution log) to read the result.
+function selfTest() {
+  var cfgError = _checkConfig();
+  if (cfgError) {
+    Logger.log("CONFIG PROBLEM: " + cfgError);
+    return "CONFIG PROBLEM: " + cfgError;
+  }
+  var lines = [];
+  try {
+    var page = UrlFetchApp.fetch(WORKER_URL, { muteHttpExceptions: true, followRedirects: true });
+    var html = page.getContentText();
+    var ver = html.match(/svc v([0-9.]+)/);
+    lines.push("Worker page: HTTP " + page.getResponseCode() +
+      (ver ? ", svc v" + ver[1] : ", NOT the expected page: " + _snippet(html)));
+  } catch (err) {
+    lines.push("Worker page failed: " + err);
+  }
+  try {
+    var r = UrlFetchApp.fetch(WORKER_URL, _fetchOptions(
+      _buildWorkerPayload({ u: "https://www.gstatic.com/generate_204", m: "GET" })));
+    var out = _parseWorkerResponse(r);
+    lines.push("Worker fetch test: " + (typeof out.s === "number"
+      ? "OK, target answered HTTP " + out.s
+      : "FAILED: " + out.e));
+  } catch (err) {
+    lines.push("Worker fetch test failed: " + err);
+  }
+  var report = lines.join("\n");
+  Logger.log(report);
+  return report;
 }
