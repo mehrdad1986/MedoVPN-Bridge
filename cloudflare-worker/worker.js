@@ -1,7 +1,8 @@
 // @ts-nocheck
+import { DurableObject } from "cloudflare:workers";
 // ^ This file is plain JavaScript. The line above only stops the dashboard editor's TypeScript checker from
 //   underlining newer runtime APIs it may not know about; it has no effect when the Worker runs.
-// Cloudflare Worker Endpoint (v3.3)
+// Cloudflare Worker Endpoint (v4.3)
 //
 // Request  (POST, JSON): { u: url, m: method, h: {headers}, b: base64Body|null, ct: contentType|null, r: followRedirects }
 // Response (JSON)      : { s: status, h: {headers}, b: base64Body }   or   { e: "error text" }
@@ -33,7 +34,7 @@ const FETCH_TIMEOUT_MS = 30000;
 // Several Set-Cookie headers cannot share one JSON key as separate values. By default they are
 // joined with ", " (the standard way to combine headers) so every value in "h" stays a string.
 // Set to true ONLY if your Go client accepts an array for "set-cookie".
-const SET_COOKIE_AS_ARRAY = false;
+const SET_COOKIE_AS_ARRAY = true;
 
 // Keep false for a browser client: 3xx replies go back to the browser, which then keeps their cookies
 // and knows the new URL. When true, requests with "r" not false are followed inside the Worker, except
@@ -46,7 +47,8 @@ const FOLLOW_REDIRECTS = false;
 //   UPSTREAM_TIMEOUT_MS (default 25000)
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 25000;
 
-const APP_VERSION = "3.3";
+const APP_VERSION = "4.3";
+const MAX_QUEUED_SOCKET_MESSAGES = 1024;
 
 // ============================== CODE ==============================
 
@@ -137,7 +139,8 @@ async function handleRequest(request, env) {
 
     let req;
     try {
-        req = await request.json();
+        const bytes = request.body ? await readCapped(request.body, 48 * 1024 * 1024) : new Uint8Array();
+        req = JSON.parse(new TextDecoder().decode(bytes));
     } catch (_) {
         return json({ e: "invalid json" }, 400);
     }
@@ -159,6 +162,24 @@ async function handleRequest(request, env) {
     const selfHosts = getSelfHosts(actualHost, workerUrl);
     if (isSelfHost(targetUrl.hostname, selfHosts)) {
         return json({ e: "self-fetch blocked" }, 400);
+    }
+
+    if (targetUrl.hostname === "medofront.internal" && targetUrl.pathname === "/health") {
+        return envelopeResponse(200, { "content-type": "application/json" }, TEXT_ENCODER.encode(JSON.stringify({
+            service: "medofront-worker", version: APP_VERSION, host: actualHost,
+            websocket: !!env.WS_SESSIONS, rangeRequests: true, cookieArrays: true,
+            message: env.WS_SESSIONS ? "HTTP and WebSocket polling available" : "Bind WS_SESSIONS to RelaySocket for WebSockets"
+        })));
+    }
+    if (req.a && String(req.a).startsWith("ws-")) {
+        if (!env.WS_SESSIONS) return json({ e: "WebSocket tunnel requires the updated Worker and WS_SESSIONS Durable Object binding. See SETUP.md." }, 501);
+        const action = String(req.a);
+        if (!["ws-open", "ws-send", "ws-poll", "ws-close"].includes(action)) return json({ e: "bad WebSocket action" }, 400);
+        const session = action === "ws-open" ? crypto.randomUUID() : String(req.sid || "");
+        if (!/^[a-f0-9-]{36}$/.test(session)) return json({ e: "invalid WebSocket session" }, 400);
+        const stub = env.WS_SESSIONS.getByName(session);
+        const result = await stub.command({ ...req, sid: session });
+        return envelopeResponse(200, { "content-type": "application/json" }, TEXT_ENCODER.encode(JSON.stringify({ ...result, sid: session })));
     }
 
     const method = String(req.m || "GET").toUpperCase();
@@ -247,9 +268,15 @@ async function directFetch(targetUrl, method, headers, bodyBytes, follow, env, m
 function buildRequestHeaders(input) {
     const headers = new Headers();
     if (input && typeof input === "object") {
+        const nominated = new Set();
+        for (const [key, value] of Object.entries(input)) {
+            if (key.toLowerCase() === "connection") {
+                for (const name of connectionHeaderNames(value)) nominated.add(name);
+            }
+        }
         for (const [key, value] of Object.entries(input)) {
             const lower = key.toLowerCase();
-            if (isDroppedRequestHeader(lower)) continue;
+            if (isDroppedRequestHeader(lower) || nominated.has(lower)) continue;
             if (value === null || value === undefined) continue;
             try {
                 headers.set(key, Array.isArray(value) ? value.join(lower === "cookie" ? "; " : ", ") : String(value));
@@ -259,6 +286,11 @@ function buildRequestHeaders(input) {
         }
     }
     return headers;
+}
+
+function connectionHeaderNames(value) {
+    const text = Array.isArray(value) ? value.join(",") : String(value || "");
+    return text.split(",").map(name => name.trim().toLowerCase()).filter(Boolean);
 }
 
 // Plain {name: value} copy of a Headers object (forEach exists in every runtime/type library).
@@ -271,9 +303,11 @@ function headersToObject(headers) {
 function buildResponseHeaders(resp, keepContentLength, env) {
     const out = {};
     const cookiesFromEach = [];
+    const nominated = new Set(connectionHeaderNames(resp.headers.get("connection")));
 
     resp.headers.forEach((v, k) => {
         const lower = k.toLowerCase();
+        if (nominated.has(lower)) return;
         if (lower === "set-cookie") {
             cookiesFromEach.push(v);
             return;
@@ -292,7 +326,7 @@ function buildResponseHeaders(resp, keepContentLength, env) {
     const cookies = typeof headerApi.getSetCookie === "function"
         ? headerApi.getSetCookie()
         : cookiesFromEach;
-    if (cookies.length) {
+    if (cookies.length && !nominated.has("set-cookie")) {
         const asArray = isEnabled(env.SET_COOKIE_AS_ARRAY, SET_COOKIE_AS_ARRAY);
         out["set-cookie"] = asArray ? cookies : cookies.join(", ");
     }
@@ -773,4 +807,145 @@ function getHTML(actualHost, workerUrl) {
   </script>
 </body>
 </html>`;
+}
+
+// One Durable Object per browser WebSocket. Incoming frames and acknowledgments
+// are persisted in SQLite; no cross-request Worker global holds socket state.
+// Apps Script carries bounded HTTP polling messages, never a WebSocket itself.
+export class RelaySocket extends DurableObject {
+    constructor(ctx, env) {
+        super(ctx, env);
+        this.socket = null;
+        this.expired = false;
+        this.waiters = new Set();
+        this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS frames (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, data BLOB NOT NULL)");
+        this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
+    }
+    getMeta(key, fallback = "") {
+        const rows = this.ctx.storage.sql.exec("SELECT value FROM meta WHERE key=?", key).toArray();
+        return rows.length ? rows[0].value : fallback;
+    }
+    setMeta(key, value) {
+        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", key, String(value));
+    }
+    wake() { for (const resolve of this.waiters) resolve(); this.waiters.clear(); }
+    markClosed(code = 1011) {
+        // An upstream close/error event may arrive after alarm() erased SQL.
+        if (this.expired) return;
+        this.setMeta("closed", code);
+        this.wake();
+    }
+    async command(input) {
+        if (this.expired) return { events: [], closed: true, code: 1000 };
+        await this.ctx.storage.setAlarm(Date.now() + 120000);
+        if (this.expired) return { events: [], closed: true, code: 1000 };
+        switch (input.a) {
+            case "ws-open": return this.open(input);
+            case "ws-send": return this.send(input);
+            case "ws-poll": return this.poll(input);
+            case "ws-close":
+                if (this.socket && this.socket.readyState === 1) this.socket.close(1000, "Client disconnected");
+                this.markClosed(1000);
+                this.ctx.storage.sql.exec("DELETE FROM frames");
+                return { closed: true, code: 1000 };
+            default: return { error: "unknown socket action" };
+        }
+    }
+    async open(input) {
+        if (this.getMeta("opened")) return { error: "session already opened" };
+        const target = new URL(String(input.u));
+        if (!["https:", "http:"].includes(target.protocol) || target.username || target.password) return { error: "invalid WebSocket destination" };
+        const headers = buildRequestHeaders(input.h);
+        headers.set("Upgrade", "websocket");
+        headers.delete("sec-websocket-extensions");
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        let response;
+        try { response = await fetch(target.toString(), { headers, redirect: "manual", signal: controller.signal }); }
+        catch (error) { return { error: "upstream WebSocket handshake failed: " + error.message }; }
+        finally { clearTimeout(timer); }
+        if (response.status !== 101 || !response.webSocket) {
+            if (response.body) await response.body.cancel();
+            return { error: "upstream WebSocket refused the handshake (HTTP " + response.status + ")" };
+        }
+        const ws = response.webSocket;
+        this.socket = ws;
+        this.setMeta("opened", "1");
+        this.setMeta("closed", "");
+        ws.accept();
+        ws.addEventListener("message", event => {
+            try {
+                if (this.expired) return;
+                if (this.getMeta("closed")) return;
+                const text = typeof event.data === "string";
+                const bytes = text ? TEXT_ENCODER.encode(event.data) : new Uint8Array(event.data);
+                // Bytes alone do not bound the queue: empty/small messages
+                // still consume SQLite rows, CPU and Apps Script poll calls.
+                const rows = this.ctx.storage.sql.exec("SELECT COUNT(*) AS count, COALESCE(SUM(length(data)),0) AS bytes FROM frames").toArray();
+                if (Number(rows[0].count) >= MAX_QUEUED_SOCKET_MESSAGES || bytes.length > 1048576 || Number(rows[0].bytes) + bytes.length > 8388608) {
+                    ws.close(1009, "Relay queue limit"); this.markClosed(1009); return;
+                }
+                this.ctx.storage.sql.exec("INSERT INTO frames(kind,data) VALUES (?,?)", text ? "text" : "binary", bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+                this.wake();
+            } catch (_) { this.markClosed(1011); try { ws.close(1011, "Relay storage error"); } catch (_) {} }
+        });
+        ws.addEventListener("close", event => this.markClosed(event.code || 1000));
+        ws.addEventListener("error", () => this.markClosed(1011));
+        return { protocol: response.headers.get("sec-websocket-protocol") || "", events: [], closed: false };
+    }
+    send(input) {
+        if (!this.socket || this.socket.readyState !== 1) return { error: "WebSocket session is closed; reconnect the browser socket", closed: true, code: 1012 };
+        const sequence = Number(input.seq);
+        const previous = Number(this.getMeta("sent", "0"));
+        if (!Number.isSafeInteger(sequence) || sequence <= 0) return { error: "invalid message sequence" };
+        if (sequence <= previous) return { sent: previous };
+        if (sequence !== previous + 1) return { error: "out-of-order message sequence" };
+        if (String(input.data || "").length > 1400000) return { error: "WebSocket message exceeds 1 MiB" };
+        const bytes = base64ToBytes(String(input.data || ""));
+        if (bytes.length > 1048576) return { error: "WebSocket message exceeds 1 MiB" };
+        this.socket.send(input.type === "text" ? new TextDecoder("utf-8", { fatal: true }).decode(bytes) : bytes);
+        this.setMeta("sent", sequence);
+        return { sent: sequence };
+    }
+    readEvents(ack) {
+        const rows = this.ctx.storage.sql.exec("SELECT seq,kind,data FROM frames WHERE seq>? ORDER BY seq LIMIT 32", ack).toArray();
+        const events = []; let size = 0;
+        for (const row of rows) {
+            const bytes = new Uint8Array(row.data);
+            if (events.length && size + bytes.length > 1048576) break;
+            const out = new Uint8Array(Math.ceil(bytes.length / 3) * 4);
+            base64Into(bytes, out, 0);
+            events.push({ seq: row.seq, type: row.kind, data: new TextDecoder().decode(out) }); size += bytes.length;
+        }
+        return events;
+    }
+    async poll(input) {
+        const ack = Number(input.ack || 0);
+        if (!Number.isSafeInteger(ack) || ack < 0) return { error: "invalid acknowledgment" };
+        this.ctx.storage.sql.exec("DELETE FROM frames WHERE seq<=?", ack);
+        let events = this.readEvents(ack);
+        if (!events.length && this.socket && this.socket.readyState === 1 && !this.getMeta("closed")) {
+            let wake;
+            const wait = new Promise(resolve => { wake = resolve; this.waiters.add(resolve); });
+            const timer = setTimeout(() => wake(), 15000);
+            await wait; clearTimeout(timer); this.waiters.delete(wake);
+            if (this.expired) return { events: [], closed: true, code: 1000 };
+            events = this.readEvents(ack);
+        }
+        const closed = this.getMeta("closed") || (!this.socket ? "1012" : "");
+        // A single poll is bounded by both message count and bytes. Closing
+        // now would make the client discard any later pages of queued frames.
+        const lastDelivered = events.length ? events[events.length - 1].seq : ack;
+        const remaining = this.ctx.storage.sql.exec("SELECT 1 FROM frames WHERE seq>? LIMIT 1", lastDelivered).toArray().length;
+        return { events, closed: !!closed && !remaining, code: Number(closed || 1000) };
+    }
+    async alarm() {
+        // deleteAll() also removes the SQLite tables. This instance and its
+        // pending polls/socket callbacks may still run after that deletion.
+        this.expired = true;
+        if (this.socket && this.socket.readyState === 1) this.socket.close(1000, "Relay session expired");
+        this.socket = null;
+        this.wake();
+        await this.ctx.storage.deleteAll();
+    }
 }

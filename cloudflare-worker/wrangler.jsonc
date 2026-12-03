@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "medofront-relay",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-02",
+  "durable_objects": {
+    "bindings": [{ "name": "WS_SESSIONS", "class_name": "RelaySocket" }]
+  },
+  "migrations": [{ "tag": "v1-socket-sessions", "new_sqlite_classes": ["RelaySocket"] }],
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true },
+    "logs": { "enabled": true, "invocation_logs": true }
+  }
+}

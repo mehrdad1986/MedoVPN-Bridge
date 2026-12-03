@@ -1,8 +1,20 @@
 # 🚀 Quick Setup Guide
 
+## Current local build: 2.2.10
+
+From the `client` directory, run `go run .` or `./medofront-bridge.exe` on Windows. To test the single Google entry IP, use `go run . -single-ip`. Keep the terminal open while running from source. The GUI address is `http://127.0.0.1:5560`.
+
+Version 2.2.10 fixes standalone YouTube video routing and uncached DNS, streamed downloads and event delivery, certificate removal after restart, and settings recovery backups. It also updates vulnerable TLS/compression dependencies. Source builds require Go 1.26+. See [the bug-fix audit](../BUGFIX_AUDIT_REPORT.md) for verification and the [December 3 recheck](../DECEMBER_RECHECK_REPORT.md) for the preceding build. Restart an already running app to use the rebuilt executable. Running `go run main.go` alone does not compile the package.
+
+Update the existing Apps Script deployment with `google-apps-script/code.gs` (4.2) and the existing Worker with `cloudflare-worker/worker.js` (4.3) to activate the server fixes. Apps Script now requires an HTTPS Worker URL without credentials and refuses to follow relay-endpoint redirects. Worker 4.3 repairs expired WebSocket sessions and connection-specific HTTP header filtering. The Worker uses the `WS_SESSIONS` binding to `RelaySocket` and the SQLite migration in `cloudflare-worker/wrangler.jsonc`. Set that configuration's Worker name to the correct existing deployment; do not assume its placeholder names the current live service. Keep your existing deployed keys and URLs when applying the source updates. No remote deployment was performed during this audit.
+
+The [2.2.7 log repair report](../LOG_FIX_REPORT.md) records the preceding fixes: relay DNS/provider visibility, fallback when Windows blocks the mini-DNS port, and distinguishing destination HTTP refusals from a failed relay. The live Claude test still returns a Cloudflare HTTP 403 challenge; this is not fixed by changing local DNS. The [2.2.6 comprehensive audit](../COMPREHENSIVE_AUDIT_REPORT.md), [2.2.5 network audit](../NETWORK_RELIABILITY_REPORT.md), [2.2.4 audit](../DEEP_AUDIT_REPORT.md) and [2.2.3 review](../RELIABILITY_REPORT.md) are preceding baselines. The original setup walkthrough below predates the new relay socket binding; copying JavaScript alone does not configure that binding.
+
 ## Prerequisites
-- Windows 10/11 or Linux
-- Administrator/root access
+
+- Windows 10/11 or Linux (macOS works too)
+- Administrator/root access (only for installing the local CA into the system trust store)
+- Go 1.26+ to build the client from source; local Windows executables are also provided
 - Google Account (for Apps Script)
 - Cloudflare Account (free tier)
 
@@ -29,8 +41,7 @@
 4. Click **Quick Edit**
 5. Copy everything from `cloudflare-worker/worker.js`
 6. Paste into the editor (replace all existing code)
-7. **Line 3**: Change `WORKER_URL = "Your-Cloudflare-worker-address"` to your worker URL
-   (Example: `https://medo-endpoint.yourname.workers.dev`)
+7. **Line 3**: Change `WORKER_URL` to your worker URL (example: `https://medo-endpoint.yourname.workers.dev`)
 8. Click **Save and Deploy**
 9. **Copy your worker URL**
 
@@ -42,28 +53,32 @@
 4. **Version**: New version
 5. Click **Deploy**
 
-### 4️⃣ Run the Client (1 minute)
+### 4️⃣ Build and Run the Client (1 minute)
 
-#### Windows
-1. Download `medovpn-bridge-windows-amd64.exe` from [Releases](../../releases)
-2. Double-click to run
-3. GUI opens automatically at http://127.0.0.1:5560
-
-#### Linux
 ```bash
-wget https://github.com/YOUR_USERNAME/MedoVPN-Bridge/releases/latest/download/medovpn-bridge-linux-amd64
-chmod +x medovpn-bridge-linux-amd64
-./medovpn-bridge-linux-amd64
+cd client
+go build -o medofront-bridge .
+
+# Linux / macOS
+./medofront-bridge
+
+# Windows (PowerShell)
+.\medofront-bridge.exe   # this .exe is produced by YOUR build, it is not shipped
 ```
+
+The control panel opens automatically at http://127.0.0.1:5560 (use `-open-gui=false` to suppress).
 
 ### 5️⃣ Configure the Client
 
 In the web GUI that opened:
 
-1. **Google Apps Script URL**: Paste your GAS URL from Step 1
-2. **Auth Key**: Enter the password you set in Step 1
-3. Click **"Install CA Certificate"**
-4. Click **"Start Proxy"**
+1. **Relay** view — **Google Apps Script URL**: paste your GAS URL from Step 1
+2. **Auth Key**: enter the password you set in Step 1 (or use **Test relay** to verify)
+3. **Fronting** view — keep **Auto** or pick an anchor profile; **Test fronting** should report the target reached through the anchor
+4. **Certificate** view — click **Generate** (or import your own), then **Install certificate**
+5. Press **Start**
+
+> Migrating from MedoVPN-Bridge? Your old `*-settings.json` is understood: the Apps Script URL, key and saved profiles are kept; the obsolete `v2rayIP` / `v2rayPort` / `v2rayType` fields are dropped automatically. There is no V2RayNG to install or keep running anymore.
 
 ### 6️⃣ Configure Your Browser
 
@@ -78,23 +93,28 @@ In the web GUI that opened:
 
 ## ✅ Test It
 
-Visit https://www.google.com - if it loads, you're connected!
+Visit https://www.google.com — if it loads, you're connected.
 
 ## 🔧 Troubleshooting
 
 **"Certificate not trusted"**
-- Re-run "Install CA Certificate" from the GUI
+- Re-run "Install certificate" from the GUI, or import `ca/medofront-ca.crt` manually as a trusted CA
 - Restart your browser
 
 **"Connection timeout"**
-- Verify both GAS and Worker are deployed
-- Test worker health: `https://your-worker.workers.dev/` (should show a webpage)
-- Check URLs in configuration
+- Verify both GAS and Worker are deployed, and that the GAS deployment access is **Anyone**
+- Test the worker health endpoint: `https://your-worker.workers.dev/`
+- In the GUI, **Test fronting** and **Test relay** isolate which layer fails
+
+**"Fronting works but the relay fails"**
+- Almost always the Apps Script deployment (wrong URL, access not "Anyone", or a stale deployment version after editing the script)
+
+**Settings file looks broken?**
+- The client moves a corrupt file aside (`*.corrupt-<timestamp>`) and starts from defaults instead of crashing; check the logs view for details.
 
 **Still having issues?**
-- Check the [full README](README.md)
-- Open an [issue](../../issues)
+- See the [full README](README.md)
 
 ## 🎉 You're Done!
 
-You now have a two-tier censorship-resistant proxy running. Stay safe!
+You now have a two-tier, domain-fronted, censorship-resistant proxy with no external proxy software to maintain. Stay safe!

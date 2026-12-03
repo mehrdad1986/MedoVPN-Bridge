@@ -1,11 +1,11 @@
-# Binaries
+# Binaries (build from source instead)
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
-medovpn-bridge
-medovpn-bridge-*
+medofront-bridge
+medofront-bridge-*
 
 # Test binary
 *.test
@@ -47,6 +47,7 @@ Thumbs.db
 *.env
 *config.json
 *settings.json
+medofront-settings.json
 gas-proxy-settings.json
 
 # Logs

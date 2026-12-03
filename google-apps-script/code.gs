@@ -1,4 +1,4 @@
-// Google Apps Script service (v3.3)
+// Google Apps Script service (v4.2)
 //
 // HOW TO USE
 //  1. Open the project's EXISTING Code.gs, select everything, and paste this file over it.
@@ -20,7 +20,7 @@ const WORKER_URL = "";
 // Optional: must equal ACCESS_KEY on the Worker. Leave "" if the Worker does not use ACCESS_KEY.
 const WORKER_KEY = "";
  
-const VERSION = "3.3";
+const VERSION = "4.2";
  
 const SKIP_HEADERS = {
   host: 1, connection: 1, "content-length": 1, "accept-encoding": 1,
@@ -35,10 +35,12 @@ function doPost(e) {
     if (!e || !e.postData || !e.postData.contents) return _json({ e: "empty request" });
  
     var req = JSON.parse(e.postData.contents);
-    if (!req || req.k !== AUTH_KEY) return _json({ e: "unauthorized" });
+    if (!AUTH_KEY || !req || req.k !== AUTH_KEY) return _json({ e: "unauthorized; configure a non-empty AUTH_KEY" });
  
     var cfgError = _checkConfig();
     if (cfgError) return _json({ e: cfgError });
+
+    if (req.a === "worker-health") return _workerHealth(req);
  
     if (Array.isArray(req.q)) return _doBatch(req.q);
     return _doSingle(req);
@@ -47,11 +49,27 @@ function doPost(e) {
     return _json({ e: String(err) });
   }
 }
+
+// Test the Worker independently instead of asking it to fetch itself. The
+// client still contacts only Apps Script; this fetch runs on Google's server.
+function _workerHealth(req) {
+  var endpoint = String(req.workerURL || WORKER_URL).trim();
+  if (!_isHTTPSWorkerURL(endpoint)) return _json({ e: "Worker health URL must use HTTPS without credentials" });
+  var options = _fetchOptions({ u: "https://medofront.internal/health", m: "GET", h: {}, r: false });
+  var key = Object.prototype.hasOwnProperty.call(req, "workerKey") ? String(req.workerKey || "") : WORKER_KEY;
+  options.headers = key ? { "x-access-key": key } : {};
+  options.followRedirects = false;
+  return _json(_parseWorkerResponse(UrlFetchApp.fetch(endpoint, options)));
+}
  
+function _isHTTPSWorkerURL(value) {
+  return typeof value === "string" && /^https:\/\/[^\s\/?#@\\]+(?:[\/?#][^\s\\]*)?$/i.test(value);
+}
+
 function _checkConfig() {
-  if (typeof WORKER_URL !== "string" || !/^https?:\/\//i.test(WORKER_URL) ||
+  if (!_isHTTPSWorkerURL(WORKER_URL) ||
       WORKER_URL.indexOf("your.workers.dev") !== -1) {
-    return "WORKER_URL is not configured in Code.gs (use the full https:// address of your worker)";
+    return "WORKER_URL is not configured in Code.gs (use the full HTTPS address of your worker without credentials)";
   }
   return null;
 }
@@ -107,11 +125,11 @@ function _doBatch(items) {
       try {
         if (responses) {
           out = _parseWorkerResponse(responses[j]);
-        } else if (REPEATABLE_METHODS[method] === 1) {
+        } else if (!jobs[j].payload.a && REPEATABLE_METHODS[method] === 1) {
           out = _parseWorkerResponse(UrlFetchApp.fetch(WORKER_URL, _fetchOptions(jobs[j].payload)));
         } else {
           // It may already have reached the site: resending could submit a form or order twice.
-          out = { e: "batch fetch failed, " + method + " not resent (it may already have been delivered): " + batchError };
+          out = { e: "batch fetch failed, " + (jobs[j].payload.a || method) + " not resent (it may already have been delivered): " + batchError };
         }
       } catch (itemErr) {
         out = { e: String(itemErr) };
@@ -129,7 +147,9 @@ function _fetchOptions(payload) {
     contentType: "application/json",
     payload: JSON.stringify(payload),
     muteHttpExceptions: true,
-    followRedirects: true
+    // A redirect from the relay endpoint must not forward its shared key to
+    // another hostname. Destination redirects are handled inside envelopes.
+    followRedirects: false
   };
   if (WORKER_KEY) opts.headers = { "x-access-key": WORKER_KEY };
   return opts;
@@ -179,7 +199,13 @@ function _buildWorkerPayload(req) {
     h: headers,
     b: req.b || null,
     ct: req.ct || null,
-    r: req.r !== false
+    r: req.r !== false,
+    a: req.a || null,
+    sid: req.sid || null,
+    ack: req.ack || 0,
+    seq: req.seq || 0,
+    data: req.data || null,
+    type: req.type || null
   };
 }
  

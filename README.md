@@ -1,806 +1,133 @@
-# 🛡️ MedoVPN Bridge
+# 🛡️ MedoFront Bridge
 
-> **A resilient, two-tier censorship circumvention solution designed for high-censorship environments**
+Current local client: **2.2.10**. See [the bug-fix audit](../BUGFIX_AUDIT_REPORT.md) for the latest reproduced defects, fixes, and verification. The [December 3 recheck](../DECEMBER_RECHECK_REPORT.md), [blackout simulation and Nova comparison](../BLACKOUT_NOVA_COMPARISON.md), and earlier audit reports record preceding baselines.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-green.svg)]()
-[![Status](https://img.shields.io/badge/Status-Production-brightgreen.svg)]()
+**Domain fronting** is directly below Overview and has separate Start/Stop controls. Starting it stops the relay VPN and uses only compatible fronting destinations, without Apps Script or the Worker. Starting the relay VPN switches back. **Detect the network condition** performs automatic Google edge, DNS and DoH checks while retaining the active browsing mode.
 
-## 📋 Overview
+On Windows, run the current source from `client` with `go run .`, or launch the rebuilt `client/medofront-bridge.exe`. `go run main.go` omits the other source files. Add `-single-ip` to pin the relay entry to `216.239.38.120:443`; websites themselves are carried inside Apps Script requests and are not limited to Google.
 
-**MedoVPN Bridge** is a sophisticated anti-censorship tool designed specifically for environments with aggressive internet filtering and deep packet inspection (DPI). It employs a **two-relay architecture** using Google Apps Script as a bridge layer and Cloudflare Workers as the endpoint, making detection and blocking significantly more difficult.
+The local Worker is **4.3** and Apps Script is **4.2**. These versions repair WebSocket expiry, HTTP header filtering, relay-key handling on redirects, and batch retries. Apply both server sources to the existing deployments to activate those fixes. Building the client does not deploy them. The Worker configuration's name is a placeholder and must identify the intended existing Worker before deployment. Keep existing deployed keys and URLs.
 
-### Why Two Relays?
+> A resilient, two-tier censorship-circumvention client for high-censorship environments — with **domain fronting built directly into the client**. No external proxy software required.
 
-In highly restrictive networks, single-hop proxies are often detected and blocked. MedoVPN Bridge adds an additional layer:
+MedoFront Bridge is the successor to the MedoVPN Bridge client. It keeps the same two-relay architecture and the same repository layout, but the **V2RayNG dependency is gone — in both the GUI and the backend**. The job V2RayNG used to do as an external local proxy is now done in-process by an embedded domain-fronting engine ported from [Domain-Fronting-app-vpn](https://github.com/mehrdad1986/Domain-Fronting-app-vpn).
 
 ```
-Browser → Local Client → Google Apps Script → Cloudflare Worker → Target Website
+Browser → MedoFront Bridge (TLS MITM, local CA) → Google Apps Script → Cloudflare Worker → Target
+                              │
+                              └─ every hop to the relay is domain-fronted
+                                 (e.g. TLS SNI www.google.com → Host script.google.com)
 ```
 
-This architecture provides:
-- ✅ **Enhanced Anonymity** - Your traffic passes through two independent services
-- ✅ **DPI Resistance** - Traffic patterns are harder to fingerprint
-- ✅ **Redundancy** - If one layer is blocked, you can switch configurations
-- ✅ **Free Infrastructure** - Leverages Google and Cloudflare's free tiers
+## Why the change?
 
----
+V2RayNG was an **external** application the user had to install, run, and keep configured at `127.0.0.1:10808` before MedoVPN Bridge could reach the relay. But the only thing the client actually needed it for was its fronting capability — exactly what [Domain-Fronting-app-vpn](https://github.com/mehrdad1986/Domain-Fronting-app-vpn) already implements in Go. So MedoFront Bridge embeds that engine:
 
-## 🌟 Key Features
+| | MedoVPN Bridge (before) | MedoFront Bridge (now) |
+|---|---|---|
+| Upstream to the relay | external V2RayNG on `127.0.0.1:10808` (HTTP/SOCKS5) | embedded fronting engine, no extra process |
+| GUI | "V2RayNG local proxy" section (IP / port / type) | "Fronting" view (profile, anchor SNI, local-DNS bypass, ad blocking) |
+| Backend | `probeV2RayPort()`, `validateV2Ray()`, `V2Ray*` settings, `recordV2Ray()`, fronted route via external proxy | `frontEngine` (Go port of Domain-Fronting-app-vpn) + `frontTransport` + `validateFronting()` |
+| Settings file | `v2rayIP` / `v2rayPort` / `v2rayType` | dropped automatically on load; Apps Script URL, key and profiles are migrated |
+| Failure mode | "V2RayNG is not reachable" when the external app was down | impossible — fronting is in-process |
 
-### 🔐 Security & Privacy
-- **HTTPS MITM Inspection** with locally-trusted CA certificates
-- **Domain fronting** capabilities through major CDN providers
-- **TLS fragmentation** to bypass SNI-based blocking
-- **No logging** - all processing happens client-side
+## What carried over from Domain-Fronting-app-vpn
 
-### 🚀 Performance
-- **Batch request optimization** for improved throughput
-- **Automatic retry** with exponential backoff
-- **Connection pooling** and reuse
-- **Hedge requests** for latency-sensitive operations
+- **Built-in anchor profiles**: Google (`www.google.com`), GitHub/Fastly (`github.githubassets.com`), Meta (`www.microsoft.com`), Cloudflare (`cloudflare.com`), plus **Auto** (per-destination rules) and custom anchors (your own SNI / dial host).
+- **DNS and persistent cache**: relay websites are resolved remotely; mini-DNS misses and bulk refresh use Apps Script → Worker → the selected DoH provider. Standalone browsing resolves new names through TLS-fronted DoH on TCP 443, with Google DNS at `8.8.8.8` / `8.8.4.4` and a Cloudflare fallback. It never starts Apps Script or uses the system resolver. Its mini-DNS listener serves saved records while bulk relay refresh is stopped. The DNS page reports both routes. Forced blackout and single-IP relay modes keep their original IP restrictions and never use the standalone DNS providers. `POST /api/dns/flush` clears temporary anchor entries and retains saved records.
+- **Standalone YouTube media**: video requests use the real `*.googlevideo.com` CDN while retaining the Google anchor SNI. A pinned Google Search IP remains the route for compatible page requests; it is not used as a universal video server. Signed media URLs, CORS headers, browser ranges, and streaming bodies are preserved. Standalone playback requires the CDN and fronted DNS paths to be reachable; use the relay when the network permits only the pinned Search entry.
+- **Chrome TLS fingerprinting** via uTLS (`utls.HelloChrome_Auto`), TLS 1.3, HTTP/2 + HTTP/1.1.
+- **Certificate verification** with multiple accepted names per anchor.
+- **ISP block-page CIDR rejection**. Legacy local-suffix preferences are retained for file compatibility; they do not create direct bypass routes. Relay browsing always goes through Apps Script.
+- **Ad blocking** (optional) and **fronting statistics** (handshakes, DoH queries/failures, fronted vs direct vs blocked requests) in the GUI.
 
-### 🎯 Reliability
-- **Health monitoring** with automatic failover
-- **Graceful degradation** when relays are unavailable
-- **Comprehensive error handling** and recovery
-- **DNS over HTTPS** (DoH) support
+## Radar — finding live Google edge IPs during a blackout
 
-### 💻 User Experience
-- **Local web GUI** for easy configuration
-- **System tray integration** (Windows)
-- **Real-time connection statistics**
-- **One-click certificate installation**
+Built for Iran's recurring national blackouts: DNS answers get forged, names resolve to block pages, and whole ranges can go silent while raw IP reachability to the CDN survives. The **Radar** (in the Fronting view) scans IPv4 CIDR ranges — the built-in list covers Google edge ranges (AS15169) — with the same Chrome-fingerprinted, domain-fronted TLS handshake a real browser session makes (SNI `www.google.com` by default), then ranks survivors by latency. Press **Use this IP** to pin a winner as the anchor's dial target; the fronting path then dials that address directly and spends no DNS queries on the anchor at all.
 
----
+- A reachability test is a real fronted handshake, not a bare TCP ping — an address appears in the results only if the full TLS path works and the certificate covers the SNI.
+- Probing is spread evenly across the ranges you give it (up to ~4,000 probes); scanning is cancellable and concurrent scans are refused. Results are kept sorted by ascending latency.
+- It is honest about its limits: it cannot defeat SNI/DPI filtering that resets the handshake itself, and it cannot make every range answer — the blacklist moves. Narrow `Ranges to scan` to what makes sense for your network, or rotate anchor SNI if IP filtering alone is not in play.
+- Pinning persists the custom Google anchor and immediately updates an active relay's next connections. It also cancels scans that could overwrite that selection. An active standalone fronting mode keeps its own anchor; the pin is used when starting the relay.
+- Endpoints: `POST /api/radar/start` · `POST /api/radar/stop` · `GET /api/radar/status` · `POST /api/radar/pin`
 
-## 🎯 Who Should Use MedoVPN Bridge?
+## Repository layout (same as MedoVPN-Bridge)
 
-### ✅ Perfect For:
-- **High-censorship countries** (China, Iran, Turkmenistan, etc.)
-- **Aggressive DPI environments** where single-hop proxies are blocked
-- **Maximum anonymity needs** - traffic goes through 2 independent providers
-- **Journalists and activists** in restrictive regions
-- **Redundancy requirements** - fallback if Cloudflare is blocked
+```
+MedoFront-Bridge/
+├── client/                  # Go client source and local Windows executables
+│   ├── main.go              # entry point, flags, control-panel startup
+│   ├── assets.go            # embedded control-panel page (HTML/CSS/JS)
+│   ├── server.go            # control-panel HTTP API + GUI handlers
+│   ├── controller.go        # proxy lifecycle (start/stop), status snapshot
+│   ├── proxy.go             # browser-facing MITM proxy + Apps Script relay
+│   ├── fronting.go          # Domain-Fronting-app-vpn engine: fronts, DoH, uTLS, dialer
+│   ├── radar.go             # edge-IP radar: CIDR expansion, fronted handshake probes, ranked results
+│   ├── probe.go             # "Test fronting" / "Test relay" / public-IP checks
+│   ├── settings.go          # persisted settings, profiles, V2RayNG migration
+│   ├── ca.go                # local inspection-CA manager (generate/import/install)
+│   ├── trust_unix.go        # system trust-store helper (Linux/macOS)
+│   ├── trust_windows.go     # system trust-store helper (Windows)
+│   ├── httpx.go             # shared helpers (logs, byte budget, pipe, …)
+│   ├── proxy_test.go        # unit tests (migration, GUI cleanliness, fronting, radar)
+│   ├── go.mod / go.sum      # module "medofront-bridge" (uTLS and Windows API helpers)
+│   └── …
+├── cloudflare-worker/
+│   └── worker.js            # endpoint relay with WebSocket sessions
+├── google-apps-script/
+│   └── code.gs              # Apps Script bridge relay
+├── releases/                # release and build instructions
+├── LICENSE                  # MIT
+├── README.md
+└── SETUP.md
+```
 
-### ⚠️ Consider Direct Mode Instead If:
-- You need **lower latency** (< 300ms)
-- You want to **stream video** without buffering
-- Your region has **moderate censorship** (single-hop works)
-- You prefer **simpler setup** (one less component)
+## Build
 
----
-
-## 🏗️ Architecture
-
-### Components
-
-#### 1. **Desktop Client** (`client/medovpn-bridge.go`)
-Local HTTP/HTTPS proxy that:
-- Intercepts browser traffic on `127.0.0.1:5555`
-- Terminates HTTPS with a local CA certificate
-- Encodes requests as JSON and forwards to Google Apps Script
-
-#### 2. **Google Apps Script Bridge** (`google-apps-script/code.gs`)
-Middleware relay that:
-- Receives JSON-encoded requests from the client
-- Forwards them to the Cloudflare Worker
-- Returns responses back to the client
-- Provides batch request optimization
-
-#### 3. **Cloudflare Worker Endpoint** (`cloudflare-worker/worker.js`)
-Final relay that:
-- Performs actual HTTP requests to target websites
-- Handles response encoding and compression
-- Implements loop detection and security measures
-- Serves a decoy website for GET requests
-
----
-
-## 📦 Installation
-
-### Prerequisites
-- **Windows 10/11** or **Linux** (kernel 3.2+)
-- Administrator/root access (for certificate installation)
-
-### Quick Start
-
-#### Option 1: Pre-built Binaries
-
-1. **Download** the latest release from the [Releases](../../releases) page:
-   - Windows: `medovpn-bridge-windows-amd64.exe`
-   - Linux: `medovpn-bridge-linux-amd64`
-   - Debian/Ubuntu: `medovpn-bridge_amd64.deb`
-
-2. **Run** the application:
-   ```bash
-   # Windows
-   .\medovpn-bridge-windows-amd64.exe
-   
-   # Linux
-   chmod +x medovpn-bridge-linux-amd64
-   ./medovpn-bridge-linux-amd64
-   ```
-
-3. **Configure** through the web GUI that opens automatically at `http://127.0.0.1:5560`
-
-#### Option 2: Build from Source
+Requires Go 1.26+. Local Windows executables are in `client` and `client/release`; to build from source:
 
 ```bash
-# Clone the repository
-git clone https://github.com/YOUR_USERNAME/MedoVPN-Bridge.git
-cd MedoVPN-Bridge/client
-
-# Build for your platform
-go build -o medovpn-bridge medovpn-bridge.go
-
-# Run
-./medovpn-bridge
+cd client
+go build -o medofront-bridge .
 ```
 
----
-
-## ⚙️ Setup Guide
-
-### Step 1: Deploy Google Apps Script
-
-1. Go to [Google Apps Script](https://script.google.com/)
-2. Create a **New Project**
-3. Copy the entire contents of `google-apps-script/code.gs`
-4. Paste into the script editor
-5. **Edit line 3**: Set your password in `AUTH_KEY`
-6. **Edit line 4**: Set your Cloudflare Worker URL in `WORKER_URL`
-7. Click **Deploy** → **New Deployment**
-8. Choose **Web app**
-9. Set access to **Anyone**
-10. Copy the deployment URL
-
-### Step 2: Deploy Cloudflare Worker
-
-1. Log in to [Cloudflare Dashboard](https://dash.cloudflare.com/)
-2. Go to **Workers & Pages**
-3. Click **Create Application** → **Create Worker**
-4. Name it (e.g., `medo-endpoint`)
-5. Click **Quick Edit**
-6. Copy the entire contents of `cloudflare-worker/worker.js`
-7. Paste into the editor
-8. **Edit line 3**: Set your worker domain in `WORKER_URL`
-9. Click **Save and Deploy**
-10. Copy the worker URL (e.g., `https://medo-endpoint.yourname.workers.dev`)
-
-### Step 3: Configure Client
-
-1. **Open the GUI**: The application opens `http://127.0.0.1:5560` automatically
-2. **Enter the Google Apps Script URL** you copied in Step 1
-3. **Enter the AUTH_KEY password** you set in Step 1
-4. **Install the CA certificate** (click the button in the GUI)
-5. **Start the proxy**
-
-### Step 4: Configure Your Browser
-
-#### Firefox (Recommended)
-1. Settings → Network Settings → **Manual proxy configuration**
-2. HTTP Proxy: `127.0.0.1` Port: `5555`
-3. ✅ Check "Also use this proxy for HTTPS"
-
-#### Chrome
-1. Install [Proxy SwitchyOmega](https://chrome.google.com/webstore/detail/proxy-switchyomega/)
-2. Create a new profile with HTTP proxy `127.0.0.1:5555`
-3. Enable the profile
-
----
-
-## 🔧 Configuration
-
-### Environment Variables
+Run it:
 
 ```bash
-# Google Apps Script URL (required)
-export GAS_SCRIPT_URL="https://script.google.com/macros/s/YOUR_SCRIPT_ID/exec"
-
-# Authentication key (required)
-export GAS_AUTH_KEY="your-secure-password"
-
-# Local proxy address (optional, default: 127.0.0.1:5555)
-export LISTEN_ADDR="127.0.0.1:5555"
-
-# GUI address (optional, default: 127.0.0.1:5560)
-export GUI_LISTEN_ADDR="127.0.0.1:5560"
-
-# CA certificate paths (optional)
-export CA_CERT_FILE="/path/to/mycert.crt"
-export CA_KEY_FILE="/path/to/mycert.key"
+./medofront-bridge                # opens the control panel at http://127.0.0.1:5560
+./medofront-bridge -generate-cert # just create the local CA, then exit
+./medofront-bridge -v             # log every fronted host (debugging)
 ```
 
-### Command-line Flags
+Flags: `-listen` (browser proxy, loopback only, default `127.0.0.1:5555`), `-gui-listen` (control panel, loopback only, default `127.0.0.1:5560`), `-open-gui` (default true), `-settings-file`, `-ca-dir`, `-ca-cert` / `-ca-key`, `-generate-cert`, `-v`, `-version`.
 
-```bash
-./medovpn-bridge \
-  --listen "127.0.0.1:5555" \
-  --gui-listen "127.0.0.1:5560" \
-  --ca-cert "/path/to/cert.crt" \
-  --ca-key "/path/to/key.key" \
-  --no-open  # Don't open GUI in browser
-```
+Environment: `GAS_SCRIPT_URL` and `GAS_AUTH_KEY` pre-fill the relay settings (they can also be entered in the GUI).
 
----
+State is stored in `medofront-bridge/` inside the per-user config directory (e.g. `~/.config/medofront-bridge/` on Linux, `%APPDATA%\medofront-bridge` on Windows): `medofront-settings.json` (contains your key — keep it private) and `ca/` (the local inspection CA).
 
-## 🛠️ Advanced Usage
+Control-panel keyboard shortcuts: `1` Overview · `2` Fronting · `3` Network · `4` DNS · `5` Relay · `6` Certificate · `7` Logs.
 
-### DNS over HTTPS (DoH)
+## How to use
 
-Enable DoH in the GUI to prevent DNS-based blocking:
-- Cloudflare: `https://1.1.1.1/dns-query`
-- Google: `https://dns.google/dns-query`
+1. Deploy `google-apps-script/code.gs` and `cloudflare-worker/worker.js` (see [SETUP.md](SETUP.md)).
+2. Build and run the client; the control panel opens automatically.
+3. In the **Relay** view, paste your Apps Script URL and `AUTH_KEY` (or use a saved profile), press **Test relay**.
+4. In the **Fronting** view, keep **Auto** or pin a profile; press **Test fronting** to verify the anchor.
+5. **Certificate** view → generate/import/install the local CA.
+   - *If the blackout is active and the anchor does not answer:* open **Fronting → Radar**, press **Start scan**, and pin a Google edge IP that survives; then press **Start** on the Overview.
+6. Point your browser at `127.0.0.1:5555` ("Also use this proxy for HTTPS").
 
-### TLS Fragmentation
+## Notes
 
-Enable ClientHello fragmentation to bypass SNI inspection:
-1. Open GUI → Settings
-2. Enable "Fragment TLS ClientHello"
-3. Adjust fragment size (default: 64 bytes)
+- **Everything from Domain-Fronting-app-vpn that the relay hop needs is here; nothing from V2RayNG remains.** The GUI contains no V2RayNG fields and the backend contains no V2RayNG code paths (a legacy MedoVPN `*-settings.json` is migrated on first load: GAS URL, key and profiles are kept, `v2ray*` fields are dropped).
+- The current relay protocols include HTTP, chunked media retrieval and WebSocket polling. See SETUP.md for the required Worker binding.
+- The client terminates browser TLS locally with its own CA; that CA never leaves the machine. Keep `ca/medofront-ca.key` private.
+- The control panel and the browser proxy bind to loopback only.
+- The relay carries ordinary browsing, APIs, bounded media chunks and WebSocket polling when the updated Worker has its `WS_SESSIONS` binding. WebRTC/UDP is not carried. Page retrieval does not establish video playback, login compatibility or support for every site.
 
-### Connection Rotation
+Run `node tools/verify-release.cjs` from `client` for the repeatable local release gate. Add `--live` for saved-credential relay and blackout-route checks, `--playback` for a real standalone YouTube test requiring 20 seconds and decoded frames, and `--package` to replace the two local executable copies after the checks pass. Requires Go 1.26+, Node.js, the existing local Miniflare/Wrangler runtime, and Chromium.
+- Settings and saved profiles (including the AUTH_KEY) can be exported as a single JSON backup and restored on the same or another machine — Relay view → **Backup & restore**. The file is as secret as a password; never share it.
 
-Rotate worker connections to avoid pattern detection:
-1. Open GUI → Settings
-2. Enable "Rotate connections"
-3. Set max connection age (default: 5 minutes)
+## License
 
----
-
-## 🔒 Security & Privacy
-
-### Multi-Layer Protection
-
-**Layer 1: Client → Google Apps Script**
-- TLS 1.3 encrypted connection
-- Authentication with AUTH_KEY
-- Request payload is JSON-encoded
-
-**Layer 2: Google Apps Script → Cloudflare Worker**
-- TLS 1.3 encrypted connection
-- Independent from first hop
-- Cloudflare cannot trace back to your IP
-
-**Layer 3: Cloudflare Worker → Target Website**
-- Standard HTTPS (if target supports it)
-- Cloudflare's IP is visible to target
-- Your IP is completely hidden
-
-### Threat Model
-
-**What MedoVPN Bridge Protects Against:**
-- ✅ Advanced DPI (Deep Packet Inspection)
-- ✅ SNI-based censorship
-- ✅ DNS-based blocking
-- ✅ IP-based blocking
-- ✅ Traffic pattern analysis
-- ✅ Single-point-of-failure blocking
-
-**Additional Benefits Over Direct Mode:**
-- Two hops = harder to correlate traffic
-- If Cloudflare is blocked, only GAS needs to work
-- Google Apps Script is rarely blocked (business-critical)
-
-**What It Does NOT Protect Against:**
-- ❌ Compromise of either Google or Cloudflare
-- ❌ Client-side malware
-- ❌ Endpoint surveillance
-- ❌ Targeted nation-state attacks with full MITM capability
-
-### Privacy Considerations
-
-**Who Can See What:**
-
-| Party | Can See |
-|-------|---------|
-| **Your ISP** | You're connecting to Google Apps Script (looks like normal Google API usage) |
-| **Google** | Encrypted requests to Cloudflare Worker, but not the final destination |
-| **Cloudflare** | Final destination URLs, but NOT your IP (sees Google's IP) |
-| **Target Website** | Cloudflare's IP, not yours |
-
-### Best Practices
-
-1. **Use strong AUTH_KEY**: Minimum 20 random characters
-2. **Enable DoH**: Prevents DNS leaks
-3. **Rotate credentials**: Change AUTH_KEY every 2-3 months
-4. **Use TLS fragmentation**: Defeats SNI inspection
-5. **Don't reuse passwords**: AUTH_KEY should be unique
-6. **Verify HTTPS**: Only visit HTTPS sites for end-to-end encryption
-
----
-
-## ❓ Frequently Asked Questions (FAQ)
-
-### General Questions
-
-**Q: Why use two relays instead of one?**  
-A: Single-hop proxies are easier to detect and block. Two independent hops (Google + Cloudflare) make traffic correlation much harder.
-
-**Q: Is this completely free?**  
-A: Yes! Uses free tiers:
-- Google Apps Script: 20,000 URL Fetch calls/day
-- Cloudflare Workers: 100,000 requests/day
-
-**Q: Which is more secure - Direct or Bridge?**  
-A: Bridge is more censorship-resistant. Direct is faster but easier to block.
-
-**Q: Can I trust Google and Cloudflare?**  
-A: They see encrypted traffic but not content (if you use HTTPS sites). For high-risk scenarios, use Tor instead.
-
-**Q: Is this legal?**  
-A: Depends on your country. It's a privacy tool, but check local laws. The developers are not responsible for your use.
-
-### Technical Questions
-
-**Q: Why Google Apps Script specifically?**  
-A: 
-- Rarely blocked (businesses depend on it)
-- Free tier is generous
-- Trusted domain (google.com)
-- Easy deployment
-
-**Q: What if Google Apps Script gets blocked?**  
-A: You can replace it with other relays: Azure Functions, AWS Lambda, or even another Cloudflare Worker.
-
-**Q: Can I see the traffic between hops?**  
-A: No, everything is TLS-encrypted. Even you can't decrypt it without compromising the services.
-
-**Q: Does this protect against government surveillance?**  
-A: Against passive surveillance (ISP logging), yes. Against active attacks (MITM with fake certificates), it depends on your threat model.
-
-**Q: How is the certificate installation safe?**  
-A: The certificate is generated locally on YOUR computer. It only works for YOUR browser. Nobody else can use it to intercept your traffic.
-
-### Performance Questions
-
-**Q: Why is Bridge slower than Direct?**  
-A: One extra hop adds ~200-500ms latency. Google Apps Script processing time contributes most of the delay.
-
-**Q: Can I improve performance?**  
-A: Yes:
-- Enable batch request optimization in GAS
-- Use hedge requests
-- Enable connection pooling
-- Multiple worker endpoints
-
-**Q: How many users can share one setup?**  
-A: Google free tier allows 20,000 requests/day. Light browsing ≈ 1000 requests/day per user, so ~15-20 users.
-
-**Q: What's the daily quota?**  
-A: Bottleneck is Google Apps Script: 20,000 URL Fetch calls/day. For heavy users, upgrade to Google Workspace (~50,000/day).
-
-### Troubleshooting Questions
-
-**Q: I get "Loop detected" errors**  
-A: Your WORKER_URL in code.gs points to wrong endpoint. It should point to Cloudflare Worker, not back to Google Apps Script.
-
-**Q: "403 Forbidden" from Google Apps Script**  
-A: AUTH_KEY mismatch. Verify password in code.gs matches client configuration exactly.
-
-**Q: Certificate errors in browser**  
-A: Certificate not installed or not trusted. Re-install from GUI and restart browser.
-
-**Q: Slow performance or timeouts**  
-A: Google Apps Script can be slow. Try:
-- Redeploying the script
-- Using multiple workers for load balancing
-- Switching to Direct mode if GAS is the bottleneck
-
-### Comparison Questions
-
-**Q: Bridge vs Tor - which is better?**  
-A:
-- **Tor**: Better anonymity, often blocked, very slow
-- **Bridge**: Better performance, harder to detect, less anonymous
-
-**Q: Bridge vs VPN?**  
-A:
-- **VPN**: Faster, easier, but VPN providers can be blocked
-- **Bridge**: Free, you control it, uses trusted infrastructure
-
-**Q: Can I combine this with Tor?**  
-A: Yes! Run Bridge → Tor for extreme privacy, but very slow.
-
----
-
-## 📡 Monitoring & Maintenance
-
-### Health Dashboard
-
-Control panel at `http://127.0.0.1:5560` shows:
-
-| Metric | Description | Target |
-|--------|-------------|--------|
-| **Latency** | Round-trip time (ms) | < 800ms |
-| **Success Rate** | % of successful requests | > 90% |
-| **GAS Quota** | Daily requests remaining | Monitor if heavy usage |
-| **Worker Health** | Cloudflare endpoint status | "Healthy" |
-| **Active Connections** | Current open connections | Varies |
-
-### Quota Monitoring
-
-**Google Apps Script Limits:**
-- Free: 20,000 URL Fetch calls/day
-- Workspace: ~50,000 URL Fetch calls/day
-
-**Check Usage:**
-1. Go to [Google Apps Script](https://script.google.com/)
-2. Open your project
-3. Left sidebar → "Executions"
-4. See daily usage
-
-**Warning Signs:**
-- Success rate drops below 85%
-- "Service invoked too many times" errors
-- Blank responses
-
-**Solutions:**
-- Upgrade to Google Workspace
-- Deploy multiple GAS instances and load-balance
-- Switch to Direct mode for heavy usage
-
-### Maintenance Tasks
-
-**Weekly:**
-- Check control panel metrics
-- Verify certificate validity
-- Review error logs (if enabled)
-
-**Monthly:**
-- Check GAS quota usage
-- Rotate AUTH_KEY password
-- Update client to latest version
-- Review Cloudflare Worker analytics
-
-**Quarterly:**
-- Redeploy Google Apps Script (new version)
-- Redeploy Cloudflare Worker
-- Review and update evasion techniques
-
----
-
-## 🌍 Deployment Scenarios
-
-### Personal Use (Single User)
-
-**Basic Setup:**
-```
-You
-↓
-Google Apps Script (1 instance)
-↓
-Cloudflare Worker (1 instance)
-```
-
-**Cost:** $0/month  
-**Quota:** 20,000 requests/day  
-**Suitable for:** Daily browsing, social media
-
----
-
-### Family/Friends (5-10 Users)
-
-**Shared Setup:**
-```
-Multiple Users
-↓
-Google Apps Script (1 instance, shared AUTH_KEY)
-↓
-Cloudflare Worker (1 instance)
-```
-
-**Cost:** $0/month  
-**Quota:** 20,000 requests/day (shared)  
-**Suitable for:** Light browsing, text content
-
-**Setup:**
-- Share GAS URL + AUTH_KEY securely (Signal, WhatsApp)
-- Each user runs own client
-- Monitor quota usage
-
----
-
-### Organization (20+ Users)
-
-**High-Availability Setup:**
-```
-Users
-├── Load Balancer (client-side)
-├── Google Apps Script #1 (AUTH_KEY_1)
-├── Google Apps Script #2 (AUTH_KEY_2)
-└── Google Apps Script #3 (AUTH_KEY_3)
-     ↓
-  Round-Robin
-     ↓
-├── Cloudflare Worker EU
-├── Cloudflare Worker US
-└── Cloudflare Worker Asia
-```
-
-**Cost:** $0 - $15/month (if using Workspace)  
-**Quota:** 60,000+ requests/day  
-**Suitable for:** Organizations, NGOs, news outlets
-
-**Setup:**
-1. Deploy 3+ GAS instances (different Google accounts)
-2. Deploy 3+ Workers (different regions)
-3. Configure client with all URLs
-4. Enable automatic failover
-
----
-
-### High-Risk Environment (Maximum Evasion)
-
-**Hardened Setup:**
-```
-You
-↓ (DoH enabled)
-Google Apps Script (custom deployment)
-↓
-Cloudflare Worker (custom domain)
-↓ (TLS fragmentation)
-Target
-```
-
-**Additional Evasion:**
-- Custom domain on Cloudflare (not *.workers.dev)
-- TLS ClientHello fragmentation
-- DNS over HTTPS (DoH)
-- Connection rotation every 2 minutes
-- Hedge requests enabled
-- Multiple fallback GAS/Worker pairs
-
----
-
-## 🔧 Advanced Configuration
-
-### Custom Cloudflare Domain
-
-**Why:** `*.workers.dev` can be fingerprinted. Custom domains look like normal traffic.
-
-**Setup:**
-1. Add domain to Cloudflare (free)
-2. Worker → Triggers → Add Custom Domain
-3. Use `api.yourdomain.com` or similar
-4. Update WORKER_URL in code.gs
-
-### Multiple Workers with Load Balancing
-
-**Scenario:** Distribute load, increase reliability
-
-**Google Apps Script Code:**
-```javascript
-const WORKERS = [
-  "https://worker1.workers.dev",
-  "https://worker2.workers.dev",
-  "https://worker3.workers.dev"
-];
-
-function doPost(e) {
-  // Round-robin or random selection
-  const worker = WORKERS[Math.floor(Math.random() * WORKERS.length)];
-  // ... rest of code
-}
-```
-
-### Docker Deployment
-
-**Dockerfile:**
-```dockerfile
-FROM golang:1.21-alpine AS builder
-WORKDIR /app
-COPY client/ .
-RUN go build -o medovpn-bridge medovpn-bridge.go
-
-FROM alpine:latest
-RUN apk --no-cache add ca-certificates
-COPY --from=builder /app/medovpn-bridge /usr/local/bin/
-EXPOSE 5555 5560
-CMD ["medovpn-bridge"]
-```
-
-**Run:**
-```bash
-docker build -t medovpn-bridge .
-docker run -d \
-  -p 5555:5555 \
-  -p 5560:5560 \
-  -e GAS_SCRIPT_URL="https://script.google.com/..." \
-  -e GAS_AUTH_KEY="your-password" \
-  medovpn-bridge
-```
-
-### Systemd Service (Linux)
-
-**File:** `/etc/systemd/system/medovpn-bridge.service`
-
-```ini
-[Unit]
-Description=MedoVPN Bridge Client
-After=network.target
-
-[Service]
-Type=simple
-User=your-username
-Environment="GAS_SCRIPT_URL=https://script.google.com/..."
-Environment="GAS_AUTH_KEY=your-password"
-ExecStart=/usr/local/bin/medovpn-bridge
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-```
-
-**Enable:**
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable medovpn-bridge
-sudo systemctl start medovpn-bridge
-```
-
-### Windows Service with NSSM
-
-```powershell
-# Download NSSM: https://nssm.cc/
-nssm install MedoVPNBridge "C:\path\to\medovpn-bridge.exe"
-nssm set MedoVPNBridge AppDirectory "C:\path\to\"
-nssm set MedoVPNBridge AppEnvironmentExtra GAS_SCRIPT_URL=https://... GAS_AUTH_KEY=password
-nssm start MedoVPNBridge
-```
-
----
-
-## 🛡️ Hardening Guide
-
-### For Maximum Censorship Resistance
-
-**1. Obfuscate All Layers**
-```bash
-✅ Use custom domain for Worker
-✅ Enable TLS fragmentation
-✅ Enable DNS over HTTPS
-✅ Rotate connections every 2-5 minutes
-✅ Enable hedge requests
-```
-
-**2. Diversify Infrastructure**
-```bash
-✅ Multiple GAS instances (different accounts)
-✅ Multiple Workers (different regions)
-✅ Automatic failover between them
-✅ Health monitoring with auto-switch
-```
-
-**3. Operational Security**
-```bash
-✅ Use strong random AUTH_KEY (30+ chars)
-✅ Rotate credentials monthly
-✅ Don't share credentials in cleartext
-✅ Use Signal/WhatsApp for sharing
-✅ Monitor for unusual activity
-```
-
-**4. Network-Level Evasion**
-```bash
-✅ Fragment TLS ClientHello (40-64 bytes)
-✅ Add random delays (10-50ms)
-✅ Vary User-Agent strings
-✅ Randomize request timing
-```
-
----
-
-## 🔍 Troubleshooting
-
-### "Certificate not trusted" errors
-**Solution**: Re-install the CA certificate from the GUI. On Windows, it must be in "Trusted Root Certification Authorities"
-
-### "Connection timeout" errors
-**Solution**: 
-1. Verify Google Apps Script and Cloudflare Worker are deployed correctly
-2. Check the URLs in your configuration
-3. Test worker health at `https://your-worker.workers.dev/health`
-
-### Slow connection speeds
-**Solution**:
-1. Enable connection pooling in Settings
-2. Reduce hedge request threshold
-3. Consider using Direct mode (MedoVPN-Direct) if GAS is the bottleneck
-
-### "Loop detected" errors
-**Solution**: This indicates a misconfiguration. Ensure `WORKER_URL` in `code.gs` points to your Cloudflare Worker, not back to the Google Apps Script.
-
----
-
-## 🌐 Use Cases
-
-### For Individuals
-- Access blocked websites and services
-- Bypass geographic restrictions
-- Protect privacy from ISP surveillance
-- Maintain access during internet shutdowns
-
-### For Organizations
-- Secure communication for journalists and activists
-- Emergency backup internet access
-- Research in restricted environments
-- Digital rights advocacy
-
----
-
-## 📊 Performance Considerations
-
-### Throughput
-- **Typical latency**: 300-800ms (depends on GAS response time)
-- **Max request size**: 10 MB (client limit)
-- **Max response size**: 32 MB (before base64 encoding)
-- **Concurrent connections**: Limited by browser (typically 6 per domain)
-
-### Limitations
-- Not suitable for video streaming (use MedoVPN-Direct instead)
-- Google Apps Script has daily quotas (URL Fetch: 20,000 calls/day for free accounts)
-- Base64 encoding adds ~33% overhead to response sizes
-
----
-
-## 🤝 Contributing
-
-We welcome contributions from the community! This project is vital for maintaining internet freedom in censored regions.
-
-### How to Contribute
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-### Areas for Improvement
-- [ ] Support for more relay providers (Azure Functions, AWS Lambda)
-- [ ] Mobile client (Android/iOS)
-- [ ] Protocol obfuscation improvements
-- [ ] Performance optimizations
-- [ ] Documentation translations
-
----
-
-## 📜 License
-
-This project is licensed under the **MIT License** - see the [LICENSE](LICENSE) file for details.
-
----
-
-## ⚠️ Disclaimer
-
-This software is provided for **legitimate privacy and security purposes** in regions where internet access is restricted. Users are responsible for complying with local laws and regulations. The developers assume no liability for misuse.
-
----
-
-## 🌍 Supporting Internet Freedom
-
-This project is dedicated to those fighting for digital rights and freedom of information worldwide. If you're in a censored region, stay safe and stay connected.
-
-### Resources
-- [Digital Security Resources](https://www.eff.org/pages/digital-security)
-- [Circumvention Tools](https://www.accessnow.org/help/)
-- [Internet Shutdown Tracker](https://www.accessnow.org/keepiton/)
-
----
-
-## 📞 Support
-
-- **Issues**: [GitHub Issues](../../issues)
-- **Discussions**: [GitHub Discussions](../../discussions)
-- **Security**: Report vulnerabilities privately to [security contact]
-
----
-
-<div align="center">
-
-**Made with ❤️ for internet freedom**
-
-⭐ Star this repo if it helps you stay connected
-
-</div>
+MIT (see [LICENSE](LICENSE)).
